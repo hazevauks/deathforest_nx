@@ -62,6 +62,7 @@ static struct {
   void *(*invoke)(void *method, void *obj, void **params, void **exc);
   void *(*compile)(void *method);
   void *(*object_class)(void *obj);
+  void *(*class_parent)(void *klass);
 } M;
 
 static int g_api_ok;
@@ -103,9 +104,15 @@ static void *invoke(void *method, void *obj, void **args) {
   return r;
 }
 
+/* Mono's lookup by name stays in the class it is given: up the hierarchy by hand
+ * (Component.get_gameObject, asked of a FixedJoystick). */
 static void *method_on(void *obj, const char *name, int nargs) {
-  void *k = M.object_class(obj);
-  return k ? M.method_from_name(k, name, nargs) : NULL;
+  for (void *k = M.object_class(obj); k; k = M.class_parent(k)) {
+    void *m = M.method_from_name(k, name, nargs);
+    if (m)
+      return m;
+  }
+  return NULL;
 }
 
 static void set_active(void *gameobject, int on) {
@@ -282,6 +289,7 @@ static void resolve_api(void) {
   API(invoke, "mono_runtime_invoke");
   API(compile, "mono_compile_method");
   API(object_class, "mono_object_get_class");
+  API(class_parent, "mono_class_get_parent");
 #undef API
   if (!g_api_ok)
     debugPrintf("[game] Mono's API is not all there: no controller in levels\n");

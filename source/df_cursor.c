@@ -10,7 +10,6 @@
  * background. What it does change (the scissor, the clear colour, the colour
  * mask, the framebuffer binding) is put back. MIT.
  */
-#include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <stdint.h>
 
@@ -19,6 +18,8 @@
 #include "rt_window.h"
 #include "util.h"
 
+/* GLES 3, not in gl2.h; Unity 6 asks for nothing less. */
+#define GL_DRAW_FRAMEBUFFER_ 0x8CA9
 #define GL_DRAW_FRAMEBUFFER_BINDING_ 0x8CA6
 
 static volatile int g_show, g_x, g_y;
@@ -84,7 +85,7 @@ static void draw(void) {
   gl_get_floatv(GL_COLOR_CLEAR_VALUE, colour);
   gl_get_booleanv(GL_COLOR_WRITEMASK, mask);
 
-  gl_bind_framebuffer(GL_FRAMEBUFFER, 0);
+  gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER_, 0);
   gl_enable(GL_SCISSOR_TEST);
   gl_color_mask(1, 1, 1, 1);
   gl_clear_color(0.0f, 0.0f, 0.0f, 1.0f);
@@ -99,7 +100,7 @@ static void draw(void) {
   gl_scissor(box_was[0], box_was[1], box_was[2], box_was[3]);
   if (!scissor_was)
     gl_disable(GL_SCISSOR_TEST);
-  gl_bind_framebuffer(GL_FRAMEBUFFER, (GLuint)fb);
+  gl_bind_framebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)fb);
 }
 
 void df_cursor_init(void) {
