@@ -1108,7 +1108,6 @@ H(ie_getDeviceId) {
 }
 
 /* =============================== FMOD output ============================== */
-H(fmod_startAudioRecord) { return jv_i(-1); /* no microphone */ }
 
 /* =============================== the tables =============================== */
 const char *const jni_class_supers[][2] = {
