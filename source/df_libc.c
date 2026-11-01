@@ -252,7 +252,22 @@ static int cond_timedwait(b_pthread_cond_t *c, b_pthread_mutex_t *m, const struc
   return b_pthread_cond_timedwait(c, m, abstime);
 }
 
+/* libunity carries its libraries' short names ("monobdwgc-2.0", "libmono-native"),
+ * and the runtime's dlopen knows a module by its file name. */
+void *b_dlopen(const char *name, int flags);
+
+static void *short_name_dlopen(const char *name, int flags) {
+  void *h = b_dlopen(name, flags);
+  if (h || !name || strstr(name, ".so"))
+    return h;
+  const char *base = strrchr(name, '/') ? strrchr(name, '/') + 1 : name;
+  char full[128];
+  snprintf(full, sizeof full, "%s%s.so", strncmp(base, "lib", 3) ? "lib" : "", base);
+  return b_dlopen(full, flags);
+}
+
 const DynLibFunction port_imports[] = {
     {"pthread_cond_timedwait", (uintptr_t)cond_timedwait},
+    {"dlopen", (uintptr_t)short_name_dlopen},
 };
 const int port_imports_count = sizeof port_imports / sizeof port_imports[0];
