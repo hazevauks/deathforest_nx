@@ -13,6 +13,7 @@ An unofficial Nintendo Switch wrapper for the Android version of
 [![Version](https://img.shields.io/badge/Version-0.0.1-4C8BF5?style=for-the-badge)](#)
 [![Unity](https://img.shields.io/badge/Unity-6000.0.46f1-000000?style=for-the-badge&logo=unity&logoColor=white)](#)
 [![ARM32](https://img.shields.io/badge/Android-armeabi--v7a_(32--bit)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#)
+[![Downloads](https://img.shields.io/github/downloads/hazevauks/deathforest_nx/total?style=for-the-badge&label=Downloads&color=8A2BE2)](https://github.com/hazevauks/deathforest_nx/releases)
 
 </div>
 
