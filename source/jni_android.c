@@ -15,9 +15,9 @@
  *     dcr_path.c to <root>/data and <root>/external;
  *   - SharedPreferences (PlayerPrefs = the save) go to dcr_prefs.c;
  *   - the device is a landscape 1280x720 "phone" at xhdpi with no network,
- *     no sensors, no vibrator, API level 29: below that a 32-bit Unity 6 takes
- *     its Java Choreographer path, which wants a looper thread (df_ndk.c
- *     serves the NDK one), and API 30 brings WindowMetrics.
+ *     no sensors, no vibrator, API level 26: above that Unity 6 only ever asks
+ *     FMOD for AAudio, and there is none here; at 26 it takes OpenSL ES
+ *     (opensles.c), given a low-latency device with a sensible burst size.
  * MIT.
  */
 #include <math.h>
@@ -346,7 +346,8 @@ H(pm_getInstallerPackageName) { return jv_l(jni_str("com.android.vending")); }
 H(pm_hasSystemFeature) {
   const char *f = S(0);
   int yes = !strncmp(f, "android.hardware.touchscreen", 28) ||
-            !strcmp(f, "android.hardware.screen.landscape");
+            !strcmp(f, "android.hardware.screen.landscape") ||
+            !strcmp(f, "android.hardware.audio.low_latency"); /* Unity's way to OpenSL ES */
   return jv_z(yes);
 }
 H(pm_checkPermission) { return jv_i(0); }
@@ -423,8 +424,8 @@ F(build_str_field) {
   }
   return jv_l(v ? jni_str(v) : NULL);
 }
-F(bv_SDK_INT) { return jv_i(29); }
-F(bv_RELEASE) { return jv_l(jni_str("10")); }
+F(bv_SDK_INT) { return jv_i(26); }
+F(bv_RELEASE) { return jv_l(jni_str("8.0.0")); }
 F(bv_INCREMENTAL) { return jv_l(jni_str("1")); }
 F(bv_CODENAME) { return jv_l(jni_str("REL")); }
 F(bv_SDK) { return jv_l(jni_str("28")); }
@@ -505,6 +506,7 @@ H(loc_getLanguage) {
   return jv_l(jni_str(lang));
 }
 H(loc_getCountry) { return jv_l(jni_str("US")); }
+H(loc_toLanguageTag) { return jv_l(jni_str("en-US")); }
 H(loc_toString) {
   JObj *l = loc_getLanguage(self, a, m).l;
   JObj *r = jni_str_fmt("%s_US", jni_utf(l));
@@ -1178,6 +1180,7 @@ const char *const jni_class_supers[][2] = {
     {"android/app/Application", "android/content/ContextWrapper"},
     {"android/content/ContextWrapper", "android/content/Context"},
     {C_PLAYER_ACT, C_PLAYER},
+    {"android/os/HandlerThread", "java/lang/Thread"},
     {C_PLAYER, "android/widget/FrameLayout"},
     {"android/widget/FrameLayout", "android/view/ViewGroup"},
     {"android/view/ViewGroup", "android/view/View"},
@@ -1343,6 +1346,7 @@ const JMethodDef jni_method_defs[] = {
     {"java/util/Locale", "getLanguage", NULL, loc_getLanguage},
     {"java/util/Locale", "getCountry", NULL, loc_getCountry},
     {"java/util/Locale", "toString", NULL, loc_toString},
+    {"java/util/Locale", "toLanguageTag", NULL, loc_toLanguageTag},
     {"java/util/Locale", "getDisplayLanguage", NULL, loc_getDisplayLanguage},
     /* File */
     {"java/io/File", "<init>", "(Ljava/lang/String;)V", file_init_s},
@@ -1538,6 +1542,24 @@ const JMethodDef jni_method_defs[] = {
     {"android/os/Handler", "postDelayed", NULL, jni_h_handler_postDelayed},
     {"android/os/Handler", "removeCallbacks", NULL, jni_h_handler_removeCallbacks},
     {"android/os/Handler", "getLooper", NULL, jni_h_handler_getLooper},
+    {"android/os/Handler", "obtainMessage", NULL, jni_h_handler_obtainMessage},
+    {"android/os/Handler", "sendMessage", NULL, jni_h_handler_sendMessage},
+    {"android/os/Handler", "sendMessageDelayed", NULL, jni_h_handler_sendMessage},
+    {"android/os/Handler", "sendEmptyMessage", NULL, jni_h_handler_sendEmptyMessage},
+    {"android/os/Handler", "sendEmptyMessageDelayed", NULL, jni_h_handler_sendEmptyMessage},
+    {"android/os/Handler", "removeMessages", NULL, jni_h_handler_removeMessages},
+    {"android/os/Handler", "removeCallbacksAndMessages", NULL, jni_h_handler_removeAll},
+    {"android/os/Message", "obtain", NULL, jni_h_message_obtain},
+    {"android/os/Message", "sendToTarget", NULL, jni_h_message_sendToTarget},
+    {"android/os/Message", "getTarget", NULL, jni_h_message_getTarget},
+    {"android/os/Message", "recycle", NULL, noop},
+    {"android/os/HandlerThread", "<init>", NULL, jni_h_ht_init},
+    {"android/os/HandlerThread", "getLooper", NULL, jni_h_ht_getLooper},
+    {"android/os/HandlerThread", "quit", NULL, ret_true},
+    {"android/os/HandlerThread", "quitSafely", NULL, ret_true},
+    {"java/lang/Thread", "start", NULL, jni_h_thread_start},
+    {"java/lang/Thread", "join", NULL, noop},
+    {"java/lang/Thread", "isAlive", NULL, ret_true},
     /* Unity's JNIBridge (in the APK) and java.lang.reflect: see jni_proxy.c */
     {"bitter/jnibridge/JNIBridge", "newInterfaceProxy", NULL, jni_h_newInterfaceProxy},
     {"bitter/jnibridge/JNIBridge", "disableInterfaceProxy", NULL, jni_h_disableInterfaceProxy},
@@ -1590,11 +1612,10 @@ const JMethodDef jni_method_defs[] = {
     {"android/view/Display$Mode", "getPhysicalWidth", NULL, view_getWidth},
     {"android/view/Display$Mode", "getPhysicalHeight", NULL, view_getHeight},
     {"android/view/Display$Mode", "getRefreshRate", NULL, disp_getRefreshRate},
-    /* The NDK's Choreographer is the one that runs (df_ndk.c); this one, if
-     * ever asked for, is there and never calls back. */
+    /* An Activity's player always takes the Java Choreographer (jni_proxy.c). */
     {"android/view/Choreographer", "getInstance", NULL, choreographer_instance},
-    {"android/view/Choreographer", "postFrameCallback", NULL, noop},
-    {"android/view/Choreographer", "removeFrameCallback", NULL, noop},
+    {"android/view/Choreographer", "postFrameCallback", NULL, jni_h_choreo_post},
+    {"android/view/Choreographer", "removeFrameCallback", NULL, jni_h_choreo_remove},
     {NULL, NULL, NULL, NULL},
 };
 
@@ -1752,6 +1773,9 @@ const JFieldDef jni_field_defs[] = {
     KI("android/media/MediaRouter", "ROUTE_TYPE_LIVE_VIDEO", 2),
     KI("android/media/MediaRouter", "ROUTE_TYPE_USER", 0x800000),
     KI("android/media/AudioManager", "STREAM_MUSIC", 3),
+    KI("android/media/AudioManager", "GET_DEVICES_OUTPUTS", 2),
+    KS("android/media/AudioManager", "PROPERTY_OUTPUT_SAMPLE_RATE", "android.media.property.OUTPUT_SAMPLE_RATE"),
+    KS("android/media/AudioManager", "PROPERTY_OUTPUT_FRAMES_PER_BUFFER", "android.media.property.OUTPUT_FRAMES_PER_BUFFER"),
     KI("android/media/AudioManager", "AUDIOFOCUS_GAIN", 1),
     KI("android/media/AudioManager", "AUDIOFOCUS_LOSS", -1),
     KI("android/media/AudioManager", "AUDIOFOCUS_LOSS_TRANSIENT", -2),

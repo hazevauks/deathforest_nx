@@ -28,8 +28,8 @@ Unity 6000.0.46f1, Mono backend, URP. The game's scripts are small: legacy
 | Boehm's stop-the-world | signals 30 and 24, `stop_info.signal` | signals asked of `GC_get_suspend_signal()`; `GC_retry_signals` on, so the restart also acknowledges and marks `THREAD_RESTARTED` |
 | Natives | all on `UnityPlayer` | the frame's on `UnityPlayerForActivityOrService`, `initJni(context, int)` on `UnityPlayer` (`df_boot.c`) |
 | C# proxies | `ReflectionHelper` handle is an int | a long (`jni_proxy.c`) |
-| Frame pacing | Choreographer patched out, vsync pumped | the NDK's `AChoreographer`, served by a thread (`df_ndk.c`): API level 29 keeps a 32-bit Unity 6 off the Java one |
-| Sound | FMOD's Java device, driven natively | FMOD's OpenSL ES output on the runtime's `opensles.c` |
+| Frame pacing | Choreographer patched out, vsync pumped | an Activity's player always takes the Java Choreographer, on a `HandlerThread`, and waits at start-up for its first message: `HandlerThread`, `Handler`, `Message` and `doFrame` are real (`jni_proxy.c`) |
+| Sound | FMOD's Java device, driven natively | FMOD's OpenSL ES output on the runtime's `opensles.c`. Above API 26 Unity only asks for AAudio, so the port says 26, with the low-latency feature and a burst size |
 | WWW | Java class | native |
 | Threads | `JNI_OnLoad` and `initJni` on the frame-loop thread | on a real UI thread: libunity takes its `ALooper` in `JNI_OnLoad` and posts to it through pipes, and crashes on the first post without one |
 | boot.config | read from the APK by the engine | through Java: `AssetManager.open` and `java.util.Scanner` (`jni_android.c`) |
@@ -63,8 +63,8 @@ clear colour, the colour mask and the framebuffer binding, all put back.
 | What | State |
 | --- | --- |
 | Build (GitHub Actions) | see the Actions tab |
-| Boot on hardware | not yet run |
-| JIT, GC | as in dcr_sea_nx on hardware; this Mono's not yet run |
+| Boot on hardware | Unity, Mono, the game's assemblies and GLES 3.2 up; first picture not yet seen |
+| JIT, GC | run on hardware: JIT self-tests pass, collections stop the world in about 1 ms |
 | Sound (FMOD on OpenSL ES) | not yet run |
 | Controller, pointer | not yet run |
 

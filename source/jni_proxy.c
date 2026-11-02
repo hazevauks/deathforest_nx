@@ -27,6 +27,12 @@
  *     run on this thread too, as they do on a phone (jni_looper_call_on_ui);
  *   - the engine thread (the one in dcr_boot's frame loop, "UnityMain" on a
  *     phone) drains its own queue between frames (jni_looper_run_engine()).
+ *   - each HandlerThread is a real thread with a queue of its own. Unity 6 runs
+ *     its Choreographer on one (for an Activity it always takes the Java one):
+ *     new HandlerThread, new Handler(looper, callback), a Message to it, and it
+ *     waits in the player's start-up until the callback has run.
+ *     Choreographer.postFrameCallback queues doFrame on the calling thread's
+ *     queue, one frame away.
  * Delivery follows Android: runOnUiThread on the UI thread runs at once,
  * everything else is queued.
  *
@@ -44,6 +50,7 @@
 #include "bionic_pthread.h"
 #include "config.h"
 #include "dcr_path.h"
+#include "dcr_time.h"
 #include "dcr_jni_unity.h"
 #include "so_util.h"
 #include "util.h"
@@ -376,7 +383,7 @@ jvalue jni_h_findLibrary(JObj *self, const jvalue *a, const JMethod *m) {
 
 /* ================================ loopers ================================= */
 typedef struct Post {
-  JObj *r;               /* a Runnable */
+  JObj *r;               /* a Runnable, a Message or a frame callback's post */
   u64 when;              /* system tick */
   struct Post *next;
 } Post;
@@ -386,18 +393,22 @@ typedef struct {
   CondVar cv;
   Post *head;
   volatile int tid;      /* the thread that drains it; 0 until known */
+  void *volatile ndk;    /* its native ALooper; NULL for the frame-loop thread */
+  JObj *looper;          /* its android.os.Looper; NULL for the UI thread's, the main one */
 } Queue;
 
-enum { LOOPER_UI = 0, LOOPER_ENGINE = 1 };
-static Queue g_q[2];
-static JObj *g_engine_looper;   /* Looper of the frame-loop thread */
+/* The UI thread, the frame-loop thread, then the HandlerThreads. */
+enum { LOOPER_UI = 0, LOOPER_ENGINE = 1, LOOPER_THREADS = 2, LOOPER_MAX = 10 };
+static Queue g_q[LOOPER_MAX];
 static int g_ui_started;
 static Mutex g_start_lock;
+
+#define C_FRAME_POST "android/view/Choreographer$PortFramePost"
+#define FRAME_MS 16
 
 void *b_ALooper_prepare(int opts);                                       /* android_ndk.c */
 int b_ALooper_pollOnce(int timeout_ms, int *fd, int *events, void **data);
 void b_ALooper_wake(void *l);
-static void *volatile g_ui_ndk_looper;
 /* A call the frame-loop thread hands over and waits for. */
 static void (*volatile g_ui_call)(void *);
 static void *g_ui_call_arg;
@@ -408,6 +419,45 @@ static void run_runnable(JObj *r) {
     run = jni_method(jni_class("java/lang/Runnable"), "run", "()V", 0);
   jni_call(r, run, NULL);
   jni_exception_report("Runnable.run");
+}
+
+/* What Handler.dispatchMessage does: the Message's Runnable, or the Handler's Callback. */
+static void run_message(JObj *msg) {
+  JObj *runnable = jni_get_field(msg, "callback").l;
+  if (runnable) {
+    run_runnable(runnable);
+    return;
+  }
+  JObj *h = jni_get_field(msg, "target").l;
+  JObj *cb = h ? h->p : NULL;
+  if (!cb)
+    return;
+  static JMethod *handle;
+  if (!handle)
+    handle = jni_method(jni_class("android/os/Handler$Callback"), "handleMessage", "(Landroid/os/Message;)Z", 0);
+  jvalue args[1];
+  args[0] = jv_l(msg);
+  jni_call(cb, handle, args);
+  jni_exception_report("Handler$Callback.handleMessage");
+}
+
+static void run_frame(JObj *post) {
+  static JMethod *do_frame;
+  if (!do_frame)
+    do_frame = jni_method(jni_class("android/view/Choreographer$FrameCallback"), "doFrame", "(J)V", 0);
+  jvalue args[1];
+  args[0] = jv_j((jlong)dcr_monotonic_ns());
+  jni_call(post->p, do_frame, args);
+  jni_exception_report("Choreographer$FrameCallback.doFrame");
+}
+
+static void run_post(JObj *r) {
+  if (jni_is(r, "android/os/Message"))
+    run_message(r);
+  else if (jni_is(r, C_FRAME_POST))
+    run_frame(r);
+  else
+    run_runnable(r);
 }
 
 static void enqueue(int q, JObj *r, u64 delay_ms) {
@@ -422,8 +472,8 @@ static void enqueue(int q, JObj *r, u64 delay_ms) {
   *pp = p;
   condvarWakeAll(&g_q[q].cv);
   mutexUnlock(&g_q[q].m);
-  if (q == LOOPER_UI && g_ui_ndk_looper)
-    b_ALooper_wake(g_ui_ndk_looper);
+  if (g_q[q].ndk)
+    b_ALooper_wake(g_q[q].ndk);
 }
 
 /* Pop the first post that is due; with `wait`, block until one is. */
@@ -451,9 +501,9 @@ static JObj *dequeue(int q, int wait) {
   return r;
 }
 
-/* How long the UI thread may sleep: until its next delayed post; -1, for ever. */
-static int ui_sleep_ms(void) {
-  Queue *Q = &g_q[LOOPER_UI];
+/* How long a looper thread may sleep: until its next delayed post; -1, for ever. */
+static int sleep_ms(int q) {
+  Queue *Q = &g_q[q];
   int ms = -1;
   mutexLock(&Q->m);
   if (Q->head) {
@@ -464,22 +514,23 @@ static int ui_sleep_ms(void) {
   return ms;
 }
 
-/* Android's main thread: what is posted to its Java looper, and its native one. */
-static void *ui_thread(void *arg) {
-  g_q[LOOPER_UI].tid = b_gettid();
-  debugPrintf("[looper] UI thread running (tid %d)\n", g_q[LOOPER_UI].tid);
-  g_ui_ndk_looper = b_ALooper_prepare(0);
+/* A thread with a looper: what is posted to its Java queue, and its native one. */
+static void *looper_thread(void *arg) {
+  const int q = (int)(intptr_t)arg;
+  g_q[q].tid = b_gettid();
+  debugPrintf("[looper] %s thread running (tid %d)\n", q == LOOPER_UI ? "UI" : "a HandlerThread's", g_q[q].tid);
+  g_q[q].ndk = b_ALooper_prepare(0);
   for (;;) {
     JObj *r;
-    while ((r = dequeue(LOOPER_UI, 0))) {
-      run_runnable(r);
+    while ((r = dequeue(q, 0))) {
+      run_post(r);
       jni_release(r);
     }
-    if (g_ui_call) {
+    if (q == LOOPER_UI && g_ui_call) {
       g_ui_call(g_ui_call_arg);
       __atomic_store_n(&g_ui_call, NULL, __ATOMIC_RELEASE);
     }
-    int ms = ui_sleep_ms();
+    int ms = sleep_ms(q);
     if (ms != 0)
       b_ALooper_pollOnce(ms, NULL, NULL, NULL);
   }
@@ -494,7 +545,7 @@ static void ensure_ui_thread(void) {
     /* The engine's JNI_OnLoad and initJni run on it: a main thread's stack. */
     b_pthread_attr_t attr = {.stack_size = 8u * 1024 * 1024};
     b_pthread_t t;
-    if (b_pthread_create(&t, &attr, ui_thread, NULL) == 0)
+    if (b_pthread_create(&t, &attr, looper_thread, (void *)(intptr_t)LOOPER_UI) == 0)
       g_ui_started = 1;
     else
       debugPrintf("[looper] could not start the UI thread\n");
@@ -504,11 +555,11 @@ static void ensure_ui_thread(void) {
 
 void jni_looper_call_on_ui(void (*fn)(void *), void *arg) {
   ensure_ui_thread();
-  while (!g_ui_ndk_looper)
+  while (!g_q[LOOPER_UI].ndk)
     svcSleepThread(1000000ll);
   g_ui_call_arg = arg;
   __atomic_store_n(&g_ui_call, fn, __ATOMIC_RELEASE);
-  b_ALooper_wake(g_ui_ndk_looper);
+  b_ALooper_wake(g_q[LOOPER_UI].ndk);
   while (__atomic_load_n(&g_ui_call, __ATOMIC_ACQUIRE))
     svcSleepThread(1000000ll);
 }
@@ -516,10 +567,10 @@ void jni_looper_call_on_ui(void (*fn)(void *), void *arg) {
 /* The frame-loop thread: its looper, and the posts due to it. */
 void jni_looper_bind_engine(void) {
   g_q[LOOPER_ENGINE].tid = b_gettid();
-  if (!g_engine_looper) {
-    g_engine_looper = jni_new("android/os/Looper");
-    g_engine_looper->immortal = 1;
-    g_engine_looper->v[0] = LOOPER_ENGINE + 1;
+  if (!g_q[LOOPER_ENGINE].looper) {
+    g_q[LOOPER_ENGINE].looper = jni_new("android/os/Looper");
+    g_q[LOOPER_ENGINE].looper->immortal = 1;
+    g_q[LOOPER_ENGINE].looper->v[0] = LOOPER_ENGINE + 1;
   }
 }
 
@@ -528,30 +579,29 @@ int jni_looper_on_engine(void) { return b_gettid() == g_q[LOOPER_ENGINE].tid; }
 void jni_looper_run_engine(void) {
   JObj *r;
   for (int budget = 64; budget-- && (r = dequeue(LOOPER_ENGINE, 0));) {
-    run_runnable(r);
+    run_post(r);
     jni_release(r);
   }
 }
 
-static int looper_of(const JObj *looper) {
-  return looper && looper->v[0] == LOOPER_ENGINE + 1 ? LOOPER_ENGINE : LOOPER_UI;
+static int looper_of(const JObj *looper) { return looper && looper->v[0] ? (int)looper->v[0] - 1 : LOOPER_UI; }
+
+/* The calling thread's queue; the UI thread's for one without a looper: a phone
+ * would give null, but nothing here can run a loop on those. */
+static int my_queue(void) {
+  int tid = b_gettid();
+  for (int q = LOOPER_ENGINE; q < LOOPER_MAX; q++)
+    if (g_q[q].looper && tid == g_q[q].tid)
+      return q;
+  return LOOPER_UI;
 }
 
-/* The looper of the calling thread: the engine's on the frame-loop thread,
- * the main (UI) one elsewhere -- a phone would give null on a thread without
- * a looper, but the previous behaviour (always the main looper) is kept for
- * those, since nothing here can run a loop on them. */
-static JObj *my_looper(void) {
-  int tid = b_gettid();
-  if (g_engine_looper && tid == g_q[LOOPER_ENGINE].tid)
-    return g_engine_looper;
-  return jni_singleton("android/os/Looper");
-}
+static JObj *looper_object(int q) { return g_q[q].looper ? g_q[q].looper : jni_singleton("android/os/Looper"); }
 
 jvalue jni_h_getMainLooper(JObj *self, const jvalue *a, const JMethod *m) {
   return jv_l(jni_singleton("android/os/Looper"));
 }
-jvalue jni_h_myLooper(JObj *self, const jvalue *a, const JMethod *m) { return jv_l(my_looper()); }
+jvalue jni_h_myLooper(JObj *self, const jvalue *a, const JMethod *m) { return jv_l(looper_object(my_queue())); }
 
 /* Activity.runOnUiThread(Runnable) */
 jvalue jni_h_runOnUiThread(JObj *self, const jvalue *a, const JMethod *m) {
@@ -567,16 +617,23 @@ jvalue jni_h_runOnUiThread(JObj *self, const jvalue *a, const JMethod *m) {
   return jv_none();
 }
 
-/* Handler(...): v[0] = 1 + the looper it posts to. Handler() and
- * Handler(Callback) bind to the calling thread's looper. */
+/* Handler(...): v[0] = 1 + the looper it posts to, p = its Callback. Handler()
+ * and Handler(Callback) bind to the calling thread's looper. */
+static void free_handler(JObj *o) {
+  jni_release(o->p);
+  o->p = NULL;
+}
 jvalue jni_h_handler_init(JObj *self, const jvalue *a, const JMethod *m) {
-  JObj *looper = !strncmp(m->sig, "(Landroid/os/Looper;", 20) ? a[0].l : my_looper();
+  const int has_looper = !strncmp(m->sig, "(Landroid/os/Looper;", 20);
+  JObj *looper = has_looper ? a[0].l : looper_object(my_queue());
   self->v[0] = 1 + looper_of(looper);
+  if (strstr(m->sig, "Handler$Callback;") && a[has_looper ? 1 : 0].l) {
+    self->p = jni_retain(a[has_looper ? 1 : 0].l);
+    self->finalize = free_handler;
+  }
   return jv_none();
 }
-static int handler_queue(const JObj *h) {
-  return h && h->v[0] == 1 + LOOPER_ENGINE ? LOOPER_ENGINE : LOOPER_UI;
-}
+static int handler_queue(const JObj *h) { return h && h->v[0] ? (int)h->v[0] - 1 : LOOPER_UI; }
 static jvalue handler_post(JObj *self, JObj *r, u64 delay_ms) {
   if (!r)
     return jv_z(0);
@@ -594,13 +651,15 @@ jvalue jni_h_handler_postDelayed(JObj *self, const jvalue *a, const JMethod *m) 
   jlong ms = !strcmp(m->sig, "(Ljava/lang/Runnable;J)Z") ? a[1].j : a[2].j;
   return handler_post(self, a[0].l, ms > 0 ? (u64)ms : 0);
 }
-jvalue jni_h_handler_removeCallbacks(JObj *self, const jvalue *a, const JMethod *m) {
-  int q = handler_queue(self);
-  JObj *r = a[0].l, *drop[16];
+
+/* Takes out of queue q the posts `match` says yes to; `what`: its second argument. */
+typedef int (*PostMatch)(const JObj *post, const void *what);
+static void drop_posts(int q, PostMatch match, const void *what) {
+  JObj *drop[16];
   int nd = 0;
   mutexLock(&g_q[q].m);
   for (Post **pp = &g_q[q].head; *pp;) {
-    if ((*pp)->r == r && nd < 16) {
+    if (nd < 16 && match((*pp)->r, what)) {
       Post *p = *pp;
       *pp = p->next;
       drop[nd++] = p->r;
@@ -612,11 +671,145 @@ jvalue jni_h_handler_removeCallbacks(JObj *self, const jvalue *a, const JMethod 
   mutexUnlock(&g_q[q].m);
   for (int i = 0; i < nd; i++)
     jni_release(drop[i]);
+}
+static int is_this_post(const JObj *post, const void *r) { return post == r; }
+jvalue jni_h_handler_removeCallbacks(JObj *self, const jvalue *a, const JMethod *m) {
+  drop_posts(handler_queue(self), is_this_post, a[0].l);
   return jv_none();
 }
 jvalue jni_h_handler_getLooper(JObj *self, const jvalue *a, const JMethod *m) {
-  return jv_l(handler_queue(self) == LOOPER_ENGINE && g_engine_looper ? g_engine_looper
-                                                                       : jni_singleton("android/os/Looper"));
+  return jv_l(looper_object(handler_queue(self)));
+}
+
+/* ------------------------------------------------------------- Message */
+/* The arguments after the Handler, by signature: what, arg1, arg2, then an Object
+ * or a Runnable (Handler.obtainMessage and Message.obtain, every form of them). */
+static JObj *new_message(JObj *target, const jvalue *a, const char *s) {
+  JObj *msg = jni_new("android/os/Message");
+  if (target)
+    jni_set_field(msg, "target", jv_l(target), 1);
+  int ints = 0;
+  while (*s && *s != ')') {
+    if (*s == 'I') {
+      jni_set_field(msg, ints == 0 ? "what" : ints == 1 ? "arg1" : "arg2", jv_i(a->i), 0);
+      ints++;
+      s++;
+    } else if (*s == 'L') {
+      if (a->l)
+        jni_set_field(msg, !strncmp(s, "Ljava/lang/Runnable;", 20) ? "callback" : "obj", jv_l(a->l), 1);
+      s = strchr(s, ';') + 1;
+    } else {
+      break;
+    }
+    a++;
+  }
+  return msg;
+}
+jvalue jni_h_handler_obtainMessage(JObj *self, const jvalue *a, const JMethod *m) {
+  return jv_l(new_message(self, a, m->sig + 1));
+}
+jvalue jni_h_message_obtain(JObj *self, const jvalue *a, const JMethod *m) {
+  static const char k_handler[] = "(Landroid/os/Handler;";
+  const size_t n = sizeof k_handler - 1;
+  if (!strncmp(m->sig, k_handler, n))
+    return jv_l(new_message(a[0].l, a + 1, m->sig + n));
+  return jv_l(new_message(NULL, a, m->sig + 1));
+}
+jvalue jni_h_message_sendToTarget(JObj *self, const jvalue *a, const JMethod *m) {
+  handler_post(jni_get_field(self, "target").l, self, 0);
+  return jv_none();
+}
+jvalue jni_h_message_getTarget(JObj *self, const jvalue *a, const JMethod *m) {
+  return jv_l(jni_retain(jni_get_field(self, "target").l));
+}
+jvalue jni_h_handler_sendMessage(JObj *self, const jvalue *a, const JMethod *m) {
+  /* sendMessage(Message) and sendMessageDelayed(Message, long) */
+  jni_set_field(a[0].l, "target", jv_l(self), 1);
+  const jlong ms = !strcmp(m->name, "sendMessageDelayed") ? a[1].j : 0;
+  return handler_post(self, a[0].l, ms > 0 ? (u64)ms : 0);
+}
+jvalue jni_h_handler_sendEmptyMessage(JObj *self, const jvalue *a, const JMethod *m) {
+  /* sendEmptyMessage(int) and sendEmptyMessageDelayed(int, long) */
+  JObj *msg = jni_new("android/os/Message");
+  jni_set_field(msg, "target", jv_l(self), 1);
+  jni_set_field(msg, "what", jv_i(a[0].i), 0);
+  const jlong ms = !strcmp(m->name, "sendEmptyMessageDelayed") ? a[1].j : 0;
+  jvalue r = handler_post(self, msg, ms > 0 ? (u64)ms : 0);
+  jni_release(msg);
+  return r;
+}
+static int is_message_what(const JObj *post, const void *what) {
+  return jni_is(post, "android/os/Message") && jni_get_field((JObj *)post, "what").i == *(const jint *)what;
+}
+jvalue jni_h_handler_removeMessages(JObj *self, const jvalue *a, const JMethod *m) {
+  drop_posts(handler_queue(self), is_message_what, &a[0].i);
+  return jv_none();
+}
+static int is_of_handler(const JObj *post, const void *handler) {
+  return jni_is(post, "android/os/Message") && jni_get_field((JObj *)post, "target").l == handler;
+}
+jvalue jni_h_handler_removeAll(JObj *self, const jvalue *a, const JMethod *m) {
+  drop_posts(handler_queue(self), is_of_handler, self);
+  return jv_none();
+}
+
+/* ------------------------------------------------------- HandlerThread */
+/* v[0] = 1 + its queue. The thread starts with Thread.start(); its Looper is there
+ * from the first, so getLooper() has nothing to wait for. */
+jvalue jni_h_ht_init(JObj *self, const jvalue *a, const JMethod *m) {
+  static volatile int next = LOOPER_THREADS;
+  const int q = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+  if (q >= LOOPER_MAX) {
+    debugPrintf("[looper] too many HandlerThreads: %s shares the UI thread's queue\n", jni_utf(a[0].l));
+    self->v[0] = LOOPER_UI + 1;
+    return jv_none();
+  }
+  JObj *looper = jni_new("android/os/Looper");
+  looper->immortal = 1;
+  looper->v[0] = q + 1;
+  g_q[q].looper = looper;
+  self->v[0] = q + 1;
+  debugPrintf("[looper] new HandlerThread(%s)\n", jni_utf(a[0].l));
+  return jv_none();
+}
+jvalue jni_h_ht_getLooper(JObj *self, const jvalue *a, const JMethod *m) {
+  return jv_l(looper_object(handler_queue(self)));
+}
+jvalue jni_h_thread_start(JObj *self, const jvalue *a, const JMethod *m) {
+  const int q = jni_is(self, "android/os/HandlerThread") ? handler_queue(self) : LOOPER_UI;
+  if (q < LOOPER_THREADS) {
+    debugPrintf("[looper] Thread.start() of a %s: nothing to run\n", self ? self->cls->name : "null");
+    return jv_none();
+  }
+  b_pthread_attr_t attr = {.stack_size = 1024u * 1024};
+  b_pthread_t t;
+  if (b_pthread_create(&t, &attr, looper_thread, (void *)(intptr_t)q) != 0)
+    debugPrintf("[looper] could not start a HandlerThread\n");
+  return jv_none();
+}
+
+/* -------------------------------------------------------- Choreographer */
+static void free_frame_post(JObj *o) {
+  jni_release(o->p);
+  o->p = NULL;
+}
+jvalue jni_h_choreo_post(JObj *self, const jvalue *a, const JMethod *m) {
+  if (!a[0].l)
+    return jv_none();
+  JObj *post = jni_new(C_FRAME_POST);
+  post->p = jni_retain(a[0].l);
+  post->finalize = free_frame_post;
+  const int q = my_queue();
+  if (q == LOOPER_UI)
+    ensure_ui_thread();
+  enqueue(q, post, FRAME_MS);
+  jni_release(post);
+  return jv_none();
+}
+static int is_frame_of(const JObj *post, const void *cb) { return jni_is(post, C_FRAME_POST) && post->p == cb; }
+jvalue jni_h_choreo_remove(JObj *self, const jvalue *a, const JMethod *m) {
+  drop_posts(my_queue(), is_frame_of, a[0].l);
+  return jv_none();
 }
 
 /* The runtime's JNI core asks here before its tables: an instance method

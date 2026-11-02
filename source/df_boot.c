@@ -182,7 +182,6 @@ int dcr_boot_run(void) {
 
   df_input_init();
   df_cursor_init();
-  df_ndk_start();
   g_thiz = jni_singleton(C_PLAYER_ACT);
   g_ctx = jni_singleton(C_ACTIVITY);
   g_surface = jni_singleton("android/view/Surface");

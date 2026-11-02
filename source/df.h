@@ -22,7 +22,4 @@ void df_game_toggle_pause(void);
 void df_cursor_init(void);
 void df_cursor_set(int show, int x, int y);
 
-/* df_ndk.c */
-void df_ndk_start(void); /* the Choreographer's frame pump */
-
 #endif

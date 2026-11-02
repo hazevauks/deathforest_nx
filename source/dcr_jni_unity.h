@@ -25,6 +25,12 @@ JNI_H_DECL(jni_h_handler_init); JNI_H_DECL(jni_h_handler_post); JNI_H_DECL(jni_h
 JNI_H_DECL(jni_h_handler_removeCallbacks); JNI_H_DECL(jni_h_handler_getLooper);
 JNI_H_DECL(jni_h_rh_getMethodID); JNI_H_DECL(jni_h_rh_getFieldID);
 JNI_H_DECL(jni_h_rh_getConstructorID); JNI_H_DECL(jni_h_rh_newProxyInstance);
+JNI_H_DECL(jni_h_handler_obtainMessage); JNI_H_DECL(jni_h_handler_sendMessage);
+JNI_H_DECL(jni_h_handler_sendEmptyMessage); JNI_H_DECL(jni_h_handler_removeMessages);
+JNI_H_DECL(jni_h_handler_removeAll); JNI_H_DECL(jni_h_message_obtain);
+JNI_H_DECL(jni_h_message_sendToTarget); JNI_H_DECL(jni_h_message_getTarget);
+JNI_H_DECL(jni_h_ht_init); JNI_H_DECL(jni_h_ht_getLooper); JNI_H_DECL(jni_h_thread_start);
+JNI_H_DECL(jni_h_choreo_post); JNI_H_DECL(jni_h_choreo_remove);
 
 /* Drop the local refs of MotionEvent.obtain() copies made during an injection. */
 void jni_release_obtained(void);
