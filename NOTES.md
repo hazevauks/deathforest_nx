@@ -31,6 +31,8 @@ Unity 6000.0.46f1, Mono backend, URP. The game's scripts are small: legacy
 | Frame pacing | Choreographer patched out, vsync pumped | the NDK's `AChoreographer`, served by a thread (`df_ndk.c`): API level 29 keeps a 32-bit Unity 6 off the Java one |
 | Sound | FMOD's Java device, driven natively | FMOD's OpenSL ES output on the runtime's `opensles.c` |
 | WWW | Java class | native |
+| Threads | `JNI_OnLoad` and `initJni` on the frame-loop thread | on a real UI thread: libunity takes its `ALooper` in `JNI_OnLoad` and posts to it through pipes, and crashes on the first post without one |
+| boot.config | read from the APK by the engine | through Java: `AssetManager.open` and `java.util.Scanner` (`jni_android.c`) |
 
 ## The controller
 

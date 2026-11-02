@@ -39,7 +39,8 @@
 /* ------------------------------------------------------------------ JNI, NDK */
 #define RT_JNI_UNHANDLED_INSTANCE_SINGLETON   1 /* Unity's C# plugins */
 #define RT_JNI_UNHANDLED_BUILDER_RETURNS_SELF 1
-#define RT_LOOPER_MAIN_IMPLICIT               0
+/* The main thread plays UnityMain, which Java gives a looper (Looper.prepare). */
+#define RT_LOOPER_MAIN_IMPLICIT               1
 
 /* ------------------------------------------------------------------ frames */
 #define RT_GL_SWAP_ENDS_FRAME 0 /* the frame is nativeRender (df_boot.c) */

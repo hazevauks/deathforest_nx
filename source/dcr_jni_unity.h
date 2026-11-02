@@ -11,6 +11,9 @@ int jni_is_proxy(const JObj *o);
 jvalue jni_proxy_call(JObj *self, JMethod *m, const jvalue *args);
 void jni_looper_bind_engine(void); /* the frame-loop thread owns the engine looper */
 void jni_looper_run_engine(void);  /* run its due posts; call between frames */
+/* Run fn(arg) on the UI thread and wait for it to return. */
+void jni_looper_call_on_ui(void (*fn)(void *), void *arg);
+int jni_looper_on_engine(void);    /* the calling thread is the frame-loop one */
 JNI_H_DECL(jni_h_newInterfaceProxy); JNI_H_DECL(jni_h_disableInterfaceProxy);
 JNI_H_DECL(jni_h_method_getName); JNI_H_DECL(jni_h_method_getDeclaringClass);
 JNI_H_DECL(jni_h_method_getReturnType); JNI_H_DECL(jni_h_method_getParameterTypes);

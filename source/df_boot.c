@@ -15,6 +15,11 @@
  *   onWindowFocusChanged      nativeFocusChanged(true)
  *   UnityMain thread          nativeRender() while it returns true
  *
+ * Which thread matters as much. The first two lines run on the UI thread
+ * (jni_proxy.c), since libunity's JNI_OnLoad takes that thread's ALooper and
+ * posts work to it for the rest of the game. The others run on this thread, the
+ * main one, which plays UnityMain.
+ *
  * The natives that drive the frame are registered on
  * com/unity3d/player/UnityPlayerForActivityOrService, the ones common to both
  * player kinds (initJni, nativeInjectEvent) on com/unity3d/player/UnityPlayer.
@@ -47,6 +52,7 @@ extern volatile int g_dcr_quit_requested;
 void dcr_mono_report(void);
 void dcr_watch_counters(void);
 void dcr_jit_emu_frame_end(void);
+void dcr_looper_run_main(int timeout_ms); /* android_ndk.c */
 
 #define C_PLAYER "com/unity3d/player/UnityPlayer"
 #define C_PLAYER_ACT "com/unity3d/player/UnityPlayerForActivityOrService"
@@ -106,6 +112,9 @@ void port_focus_gained(void) {
 }
 
 /* ------------------------------------------------------------------ boot */
+static int g_engine_rc;
+static void *g_ctx_for_ui;
+
 static int load_engine(void) {
   fn_onload main_onload = (fn_onload)so_try_find_addr_rx(&main_mod, "JNI_OnLoad");
   if (!main_onload) {
@@ -125,6 +134,12 @@ static int load_engine(void) {
   jni_release(dir);
   debugPrintf("[boot] NativeLoader.load(\"%s\") -> %d\n", LIB_DIR, ok);
   return ok ? 0 : -1;
+}
+
+static void load_engine_on_ui(void *arg) { g_engine_rc = load_engine(); }
+
+static void init_jni_on_ui(void *arg) {
+  U.initJni(g_jni_env, g_thiz, g_ctx_for_ui, CONTEXT_ACTIVITY_OR_SERVICE);
 }
 
 static int resolve_natives(void) {
@@ -159,7 +174,8 @@ int dcr_boot_run(void) {
   jni_looper_bind_engine(); /* this thread plays UnityMain: Handler() here posts to it */
   dcr_watchdog_start();     /* log flushing + hang reports from here on */
   dcr_watch_counters();     /* JIT, signal and GC counters in its reports (dcr_watch.c) */
-  if (load_engine() != 0 || resolve_natives() != 0)
+  jni_looper_call_on_ui(load_engine_on_ui, NULL);
+  if (g_engine_rc != 0 || resolve_natives() != 0)
     fatal_error("The engine did not start (see debug.log).\n\n"
                 "Check that the .so files in the game's folder come from the same\n"
                 "copy of Death Forest as game.apk.");
@@ -172,7 +188,8 @@ int dcr_boot_run(void) {
   g_surface = jni_singleton("android/view/Surface");
 
   debugPrintf("[boot] initJni\n");
-  U.initJni(g_jni_env, g_thiz, g_ctx, CONTEXT_ACTIVITY_OR_SERVICE);
+  g_ctx_for_ui = g_ctx;
+  jni_looper_call_on_ui(init_jni_on_ui, NULL);
   debugPrintf("[boot] initJni returned\n");
 
   debugPrintf("[boot] nativeRecreateGfxState(0, surface)\n");
@@ -198,6 +215,7 @@ int dcr_boot_run(void) {
     df_game_frame(frames); /* the game's C#, once its assemblies are in (df_game.c) */
     df_input_frame();
     jni_looper_run_engine(); /* what the engine posted to its own looper */
+    dcr_looper_run_main(0);  /* and to this thread's native one */
     dcr_boost_frame_begin();
     jboolean alive = U.render(g_jni_env, g_thiz);
     dcr_jit_emu_frame_end(); /* emulator only: JIT code patched this frame (jit_arena.c) */

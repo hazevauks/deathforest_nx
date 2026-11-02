@@ -38,6 +38,11 @@
 #include "dcr_jni_unity.h"
 #include "util.h"
 
+#ifndef MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#endif
+#include <miniz/miniz.h>
+
 void dcr_window_size(int *w, int *h);   /* android_ndk.c */
 const char *dcr_game_root(void);        /* main.c */
 int b_clock_gettime(int clk, struct b_timespec *ts); /* bionic_time.c */
@@ -268,7 +273,61 @@ H(up_quit) {
 }
 F(up_currentActivity) { return jv_l(jni_singleton(C_ACTIVITY)); }
 
+/* AssetManager.open(name): an InputStream over assets/<name> of the APK, and the
+ * java.util.Scanner libunity reads it with. That is how Unity 6 gets boot.config. */
+static void free_stream(JObj *o) {
+  mz_free(o->p);
+  o->p = NULL;
+}
+H(assets_open) {
+  char path[300];
+  snprintf(path, sizeof path, "assets/%s", S(0));
+  mz_zip_archive zip;
+  memset(&zip, 0, sizeof zip);
+  size_t size = 0;
+  void *data = NULL;
+  if (mz_zip_reader_init_file(&zip, dcr_apk_path(), 0)) {
+    data = mz_zip_reader_extract_file_to_heap(&zip, path, &size, 0);
+    mz_zip_reader_end(&zip);
+  }
+  debugPrintf("[assets] open(%s): %u bytes\n", S(0), (unsigned)size);
+  if (!data) {
+    jni_throw("java/io/FileNotFoundException", S(0));
+    return jv_l(NULL);
+  }
+  JObj *o = jni_new("java/io/InputStream");
+  o->p = data;
+  o->v[0] = (intptr_t)size;
+  o->finalize = free_stream;
+  return jv_l(o);
+}
+static void free_scanner(JObj *o) {
+  jni_release(o->p);
+  o->p = NULL;
+}
+H(scanner_init) {
+  self->p = jni_retain(a[0].l);
+  self->finalize = free_scanner;
+  return jv_none();
+}
+/* Only ever asked for the whole stream (useDelimiter("\\A")). */
+H(scanner_next) {
+  JObj *in = self->p;
+  size_t n = in && in->p ? (size_t)in->v[0] : 0;
+  char *text = malloc(n + 1);
+  if (!text)
+    return jv_l(jni_str(""));
+  if (n)
+    memcpy(text, in->p, n);
+  text[n] = 0;
+  JObj *r = jni_str(text);
+  free(text);
+  return jv_l(r);
+}
+H(scanner_self) { return jv_l(jni_retain(self)); }
+
 H(up_getContext) { return jv_l(jni_singleton(C_ACTIVITY)); }
+H(up_runningOnMainThread) { return jv_z(jni_looper_on_engine()); }
 H(fmod_mgr_instance) { return jv_l(jni_singleton("org/fmod/FmodAndroidAudioManager")); }
 H(choreographer_instance) { return jv_l(jni_singleton("android/view/Choreographer")); }
 
@@ -1501,7 +1560,7 @@ const JMethodDef jni_method_defs[] = {
     {"android/app/UiModeManager", "getCurrentModeType", NULL, uimode_getCurrentModeType},
     {"android/net/Uri", "encode", NULL, uri_encode},
     /* Unity 6: what UnityPlayerForActivityOrService and its helpers answer */
-    {C_PLAYER, "runningOnMainThread", NULL, ret_true},
+    {C_PLAYER, "runningOnMainThread", NULL, up_runningOnMainThread},
     {C_PLAYER, "getSplashEnabled", NULL, ret_false},
     {C_PLAYER, "disableStaticSplashScreen", NULL, noop},
     {C_PLAYER, "getFrameLayout", NULL, up_getView},
@@ -1514,6 +1573,11 @@ const JMethodDef jni_method_defs[] = {
     {C_PLAYER, "startOrientationListener", NULL, noop},
     {C_PLAYER, "isUaaLUseCase", NULL, ret_false},
     {C_PLAYER, "skipPermissionsDialog", NULL, ret_true},
+    {"android/content/res/AssetManager", "open", "(Ljava/lang/String;)Ljava/io/InputStream;", assets_open},
+    {"java/util/Scanner", "<init>", "(Ljava/io/InputStream;Ljava/lang/String;)V", scanner_init},
+    {"java/util/Scanner", "useDelimiter", NULL, scanner_self},
+    {"java/util/Scanner", "next", NULL, scanner_next},
+    {"java/util/Scanner", "close", NULL, noop},
     {"org/fmod/FmodAndroidAudioManager", "getInstance", NULL, fmod_mgr_instance},
     {"org/fmod/FmodAndroidAudioManager", "setActivity", NULL, noop},
     /* the display's one mode */

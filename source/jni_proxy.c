@@ -21,7 +21,10 @@
  * thread with a Handler bound to that thread's looper. Nothing ran either
  * before, so anything waiting for such a callback waited for ever. Here:
  *   - the UI thread is a real thread (created through the bionic pthread shim
- *     so the Mono GC bridge sees it) draining a time-ordered queue;
+ *     so the Mono GC bridge sees it) draining a time-ordered queue, and the
+ *     native ALooper it owns: Unity 6 takes that looper with ALooper_forThread
+ *     in JNI_OnLoad and posts to it through pipes, so JNI_OnLoad and initJni
+ *     run on this thread too, as they do on a phone (jni_looper_call_on_ui);
  *   - the engine thread (the one in dcr_boot's frame loop, "UnityMain" on a
  *     phone) drains its own queue between frames (jni_looper_run_engine()).
  * Delivery follows Android: runOnUiThread on the UI thread runs at once,
@@ -391,6 +394,14 @@ static JObj *g_engine_looper;   /* Looper of the frame-loop thread */
 static int g_ui_started;
 static Mutex g_start_lock;
 
+void *b_ALooper_prepare(int opts);                                       /* android_ndk.c */
+int b_ALooper_pollOnce(int timeout_ms, int *fd, int *events, void **data);
+void b_ALooper_wake(void *l);
+static void *volatile g_ui_ndk_looper;
+/* A call the frame-loop thread hands over and waits for. */
+static void (*volatile g_ui_call)(void *);
+static void *g_ui_call_arg;
+
 static void run_runnable(JObj *r) {
   static JMethod *run;
   if (!run)
@@ -411,6 +422,8 @@ static void enqueue(int q, JObj *r, u64 delay_ms) {
   *pp = p;
   condvarWakeAll(&g_q[q].cv);
   mutexUnlock(&g_q[q].m);
+  if (q == LOOPER_UI && g_ui_ndk_looper)
+    b_ALooper_wake(g_ui_ndk_looper);
 }
 
 /* Pop the first post that is due; with `wait`, block until one is. */
@@ -438,13 +451,37 @@ static JObj *dequeue(int q, int wait) {
   return r;
 }
 
+/* How long the UI thread may sleep: until its next delayed post; -1, for ever. */
+static int ui_sleep_ms(void) {
+  Queue *Q = &g_q[LOOPER_UI];
+  int ms = -1;
+  mutexLock(&Q->m);
+  if (Q->head) {
+    u64 now = armGetSystemTick();
+    ms = Q->head->when <= now ? 0 : (int)(armTicksToNs(Q->head->when - now) / 1000000ull) + 1;
+  }
+  mutexUnlock(&Q->m);
+  return ms;
+}
+
+/* Android's main thread: what is posted to its Java looper, and its native one. */
 static void *ui_thread(void *arg) {
   g_q[LOOPER_UI].tid = b_gettid();
   debugPrintf("[looper] UI thread running (tid %d)\n", g_q[LOOPER_UI].tid);
+  g_ui_ndk_looper = b_ALooper_prepare(0);
   for (;;) {
-    JObj *r = dequeue(LOOPER_UI, 1);
-    run_runnable(r);
-    jni_release(r);
+    JObj *r;
+    while ((r = dequeue(LOOPER_UI, 0))) {
+      run_runnable(r);
+      jni_release(r);
+    }
+    if (g_ui_call) {
+      g_ui_call(g_ui_call_arg);
+      __atomic_store_n(&g_ui_call, NULL, __ATOMIC_RELEASE);
+    }
+    int ms = ui_sleep_ms();
+    if (ms != 0)
+      b_ALooper_pollOnce(ms, NULL, NULL, NULL);
   }
   return NULL;
 }
@@ -454,13 +491,26 @@ static void ensure_ui_thread(void) {
     return;
   mutexLock(&g_start_lock);
   if (!g_ui_started) {
+    /* The engine's JNI_OnLoad and initJni run on it: a main thread's stack. */
+    b_pthread_attr_t attr = {.stack_size = 8u * 1024 * 1024};
     b_pthread_t t;
-    if (b_pthread_create(&t, NULL, ui_thread, NULL) == 0)
+    if (b_pthread_create(&t, &attr, ui_thread, NULL) == 0)
       g_ui_started = 1;
     else
       debugPrintf("[looper] could not start the UI thread\n");
   }
   mutexUnlock(&g_start_lock);
+}
+
+void jni_looper_call_on_ui(void (*fn)(void *), void *arg) {
+  ensure_ui_thread();
+  while (!g_ui_ndk_looper)
+    svcSleepThread(1000000ll);
+  g_ui_call_arg = arg;
+  __atomic_store_n(&g_ui_call, fn, __ATOMIC_RELEASE);
+  b_ALooper_wake(g_ui_ndk_looper);
+  while (__atomic_load_n(&g_ui_call, __ATOMIC_ACQUIRE))
+    svcSleepThread(1000000ll);
 }
 
 /* The frame-loop thread: its looper, and the posts due to it. */
@@ -472,6 +522,8 @@ void jni_looper_bind_engine(void) {
     g_engine_looper->v[0] = LOOPER_ENGINE + 1;
   }
 }
+
+int jni_looper_on_engine(void) { return b_gettid() == g_q[LOOPER_ENGINE].tid; }
 
 void jni_looper_run_engine(void) {
   JObj *r;
