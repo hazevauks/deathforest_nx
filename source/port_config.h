@@ -32,8 +32,8 @@
 #define RT_ZLIB_HOLDBACK 0
 
 /* ------------------------------------------------------------------ sound */
-/* FMOD inside libunity asks for AAudio first (dlopen libaaudio.so: not here),
- * then OpenSL ES: the runtime's, on audout. */
+/* FMOD inside libunity plays through its Java device at API 26 (df_audio.c). If
+ * Unity ever asks for OpenSL ES instead, the runtime's is there. */
 #define RT_OPENSLES 1
 
 /* ------------------------------------------------------------------ JNI, NDK */

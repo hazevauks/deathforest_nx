@@ -16,8 +16,8 @@
  *   - SharedPreferences (PlayerPrefs = the save) go to dcr_prefs.c;
  *   - the device is a landscape 1280x720 "phone" at xhdpi with no network,
  *     no sensors, no vibrator, API level 26: above that Unity 6 only ever asks
- *     FMOD for AAudio, and there is none here; at 26 it takes OpenSL ES
- *     (opensles.c), given a low-latency device with a sensible burst size.
+ *     FMOD for AAudio, and there is none here; at 26 FMOD takes its Java device
+ *     (df_audio.c).
  * MIT.
  */
 #include <math.h>
@@ -325,6 +325,14 @@ H(scanner_next) {
   return jv_l(r);
 }
 H(scanner_self) { return jv_l(jni_retain(self)); }
+
+void df_audio_start(JObj *device); /* df_audio.c */
+void df_audio_stop(void);
+int df_audio_running(void);
+H(fmod_start) { df_audio_start(self); return jv_none(); }
+H(fmod_stop) { df_audio_stop(); return jv_none(); }
+H(fmod_isRunning) { return jv_z(df_audio_running()); }
+H(fmod_startAudioRecord) { return jv_i(-1); /* no microphone */ }
 
 H(up_getContext) { return jv_l(jni_singleton(C_ACTIVITY)); }
 H(up_runningOnMainThread) { return jv_z(jni_looper_on_engine()); }
@@ -1600,6 +1608,12 @@ const JMethodDef jni_method_defs[] = {
     {"java/util/Scanner", "useDelimiter", NULL, scanner_self},
     {"java/util/Scanner", "next", NULL, scanner_next},
     {"java/util/Scanner", "close", NULL, noop},
+    {"org/fmod/FMODAudioDevice", "start", NULL, fmod_start},
+    {"org/fmod/FMODAudioDevice", "stop", NULL, fmod_stop},
+    {"org/fmod/FMODAudioDevice", "close", NULL, fmod_stop},
+    {"org/fmod/FMODAudioDevice", "isRunning", NULL, fmod_isRunning},
+    {"org/fmod/FMODAudioDevice", "startAudioRecord", NULL, fmod_startAudioRecord},
+    {"org/fmod/FMODAudioDevice", "stopAudioRecord", NULL, noop},
     {"org/fmod/FmodAndroidAudioManager", "getInstance", NULL, fmod_mgr_instance},
     {"org/fmod/FmodAndroidAudioManager", "setActivity", NULL, noop},
     /* the display's one mode */
